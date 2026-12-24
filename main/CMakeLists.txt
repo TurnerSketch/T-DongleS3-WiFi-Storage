@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "app_config.c"
+        "app_status.c"
+        "display.c"
+        "esp_lcd_st7735.c"
+        "ftp_server.c"
+        "storage.c"
+        "web_server.c"
+        "webdav_server.c"
+        "wifi_ap.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        lwip
+        esp_driver_sdmmc
+        esp_driver_spi
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_lcd
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_server
+        esp_timer
+        nvs_flash
+        fatfs
+        sdmmc
+        esp_tinyusb
+)
