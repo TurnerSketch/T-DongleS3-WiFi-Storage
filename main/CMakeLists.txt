@@ -5,6 +5,7 @@ idf_component_register(
         "app_status.c"
         "display.c"
         "esp_lcd_st7735.c"
+        "bt_server.c"
         "ftp_server.c"
         "storage.c"
         "web_server.c"
@@ -13,6 +14,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         lwip
+        bt
         esp_driver_sdmmc
         esp_driver_spi
         esp_driver_gpio

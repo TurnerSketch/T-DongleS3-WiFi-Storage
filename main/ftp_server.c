@@ -46,7 +46,7 @@ static const char *TAG = "ftp";
 #define FTP_REL_MAX   224
 #define FTP_FULL_MAX  256
 #define FTP_LINE_MAX  512
-#define FTP_IO_BUF    4096
+#define FTP_IO_BUF    8192
 #define FTP_RX_SIZE   512
 
 static volatile bool s_enabled;
@@ -666,9 +666,6 @@ static void ftp_cmd_stor(ftp_session_t *s, const char *arg, bool append)
         remove(full);
     }
     storage_fs_unlock();
-    if (ok && strcmp(ftp_base_name(rel), "passwd.txt") == 0) {
-        wifi_ap_reload_password_from_sd();
-    }
     ftp_reply(s, ok ? "226 Transfer complete" : "426 Connection closed; transfer aborted");
 }
 
@@ -782,9 +779,6 @@ static void ftp_cmd_dele(ftp_session_t *s, const char *arg)
         storage_refresh_space();
     }
     storage_fs_unlock();
-    if (ok && strcmp(ftp_base_name(rel), "passwd.txt") == 0) {
-        wifi_ap_reload_password_from_sd();
-    }
     ftp_reply(s, ok ? "250 File deleted" : "550 Cannot delete file");
 }
 
@@ -869,9 +863,6 @@ static void ftp_cmd_rnto(ftp_session_t *s, const char *arg)
         app_status_event(T("FTP rename: %s", "FTP переим: %s"), ftp_base_name(dst));
     }
     storage_fs_unlock();
-    if (ok && (strcmp(ftp_base_name(s->rnfr), "passwd.txt") == 0 || strcmp(ftp_base_name(dst), "passwd.txt") == 0)) {
-        wifi_ap_reload_password_from_sd();
-    }
     ftp_reply(s, ok ? "250 Rename successful" : "550 Rename failed");
 }
 

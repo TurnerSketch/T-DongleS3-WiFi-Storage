@@ -1,4 +1,9 @@
-/* 5x7 ASCII font (0x20..0x7E), extracted from Adafruit GFX glcdfont.c (BSD license). */
+/*
+ * 5x7 ASCII font (0x20..0x7E), extracted from the Adafruit GFX Library
+ * (src/glcdfont.c). SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2012 Adafruit Industries. All rights reserved.
+ * See THIRD_PARTY_NOTICES.md for the full license text.
+ */
 #pragma once
 #include <stdint.h>
 static const uint8_t font5x7[95][5] = {

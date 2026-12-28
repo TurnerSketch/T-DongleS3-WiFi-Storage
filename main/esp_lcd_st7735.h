@@ -1,3 +1,11 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2022 Xinyuan-LilyGO
+ *
+ * Copied from Xinyuan-LilyGO/T-Dongle-S3 (examples/factory_screen/esp_lcd_st7735.h).
+ * See THIRD_PARTY_NOTICES.md for the full license text.
+ */
+
 #pragma once
 
 #include "driver/spi_master.h"

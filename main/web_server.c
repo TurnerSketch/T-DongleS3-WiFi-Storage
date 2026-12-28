@@ -10,12 +10,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_system.h"
 
 #include "app_config.h"
 #include "app_status.h"
 #include "board.h"
+#include "bt_server.h"
 #include "ftp_server.h"
 #include "storage.h"
 #include "webdav_server.h"
@@ -63,6 +66,15 @@ static const char *TAG = "web";
     ".setrow label{min-width:180px;font-size:13px;color:#c5d2e2}" \
     ".opt{display:block;margin:6px 0;font-size:14px}" \
     ".hint{font-size:12px;color:#93a4b8;margin:6px 0 0}" \
+    ".drop{border:2px dashed #2d3f61;border-radius:10px;padding:12px;text-align:center;transition:border-color .15s,background .15s}" \
+    ".drop.over{border-color:#6cc7ff;background:#13233d}" \
+    ".drop p{margin:0 0 8px;font-size:13px;color:#93a4b8}" \
+    ".drop .row{justify-content:center;margin-top:0}" \
+    ".prog{display:none;height:8px;background:#0f1522;border-radius:99px;overflow:hidden;margin-top:10px}" \
+    ".prog i{display:block;height:100%;width:0;background:#2563eb;transition:width .1s linear}" \
+    ".prog.err i{background:#b3261e}" \
+    ".ptxt{font-size:12px;color:#93a4b8;margin-top:4px;min-height:15px}" \
+    ".btstate{font-size:13px;color:#93a4b8}" \
     "@media (max-width:600px){td.act{white-space:normal}td.act form input[type=text]{width:90px}th,td{padding:6px 3px}}"
 
 /* ------------------------------------------------------------------------- */
@@ -382,6 +394,8 @@ static void send_banner(httpd_req_t *req, const app_status_t *st)
     const char *badge = T("WiFi mode", "Режим WiFi");
     const char *bcls = "badge";
     char meta[320];
+    char ssid[33];
+    wifi_ap_get_ssid(ssid, sizeof(ssid));
 
     if (st->mode == APP_MODE_USB) {
         badge = T("USB drive mode", "Режим USB-диска");
@@ -404,22 +418,22 @@ static void send_banner(httpd_req_t *req, const app_status_t *st)
     if (st->mode == APP_MODE_USB) {
         snprintf(meta, sizeof(meta),
                  T("microSD is attached to the PC as a USB drive | AP %s",
-                   "microSD подключена к ПК как USB-диск | AP %s"), AP_SSID);
+                   "microSD подключена к ПК как USB-диск | AP %s"), ssid);
     } else if (st->mode == APP_MODE_WIFI) {
         char free_s[16];
         fmt_size((uint64_t)st->free_kb * 1024ULL, free_s, sizeof(free_s));
         snprintf(meta, sizeof(meta),
                  T("AP %s | http://%s | free %s | clients %u",
                    "AP %s | http://%s | свободно %s | клиентов %u"),
-                 AP_SSID, st->ip, free_s, (unsigned)st->clients);
+                 ssid, st->ip, free_s, (unsigned)st->clients);
     } else if (st->mode == APP_MODE_NOSD) {
         snprintf(meta, sizeof(meta),
                  T("No microSD card detected | AP %s | http://%s",
-                   "microSD не найдена | AP %s | http://%s"), AP_SSID, st->ip);
+                   "microSD не найдена | AP %s | http://%s"), ssid, st->ip);
     } else {
         snprintf(meta, sizeof(meta),
                  T("microSD has no FAT32 filesystem | AP %s | http://%s",
-                   "На microSD нет FAT32 | AP %s | http://%s"), AP_SSID, st->ip);
+                   "На microSD нет FAT32 | AP %s | http://%s"), ssid, st->ip);
     }
     chunk_html_escaped(req, meta);
     chunk_str(req, "</div></div>");
@@ -483,6 +497,43 @@ static esp_err_t send_usb_mode_page(httpd_req_t *req)
                                "чтобы вернуться в режим WiFi."));
 }
 
+static esp_err_t send_nofs_page(httpd_req_t *req, const char *status, const char *err)
+{
+    app_status_t st;
+    app_status_get(&st);
+    if (status) {
+        httpd_resp_set_status(req, status);
+    }
+    send_html_head(req, T("microSD is not FAT32", "microSD не в FAT32"));
+    send_banner(req, &st);
+    chunk_str(req, "<div class=\"card\"><h2>");
+    chunk_str(req, T("microSD is not FAT32", "microSD не в FAT32"));
+    chunk_str(req, "</h2><p style=\"margin:0 0 8px\">");
+    chunk_str(req, T("The card has no FAT32 filesystem that the file manager can use.",
+                     "На карте нет файловой системы FAT32, доступной файловому менеджеру."));
+    chunk_str(req, "</p>");
+    if (err && err[0]) {
+        chunk_str(req, "<p style=\"margin:0 0 8px;color:#ffb4ae\">");
+        chunk_html_escaped(req, err);
+        chunk_str(req, "</p>");
+    }
+    chunk_str(req, "<p style=\"margin:0 0 10px;color:#93a4b8;font-size:13px\">");
+    chunk_str(req, T("You can format the card as FAT32 right here (all data on the card will be erased), "
+                     "or press the BOOT button once to switch to USB drive mode and format it on the PC.",
+                     "Можно отформатировать карту в FAT32 прямо здесь (все данные на карте будут удалены) "
+                     "или нажать кнопку BOOT один раз, перейти в режим USB-диска и отформатировать её на ПК."));
+    chunk_str(req, "</p><div class=\"row\"><form method=\"post\" action=\"/format\" onsubmit=\"return confirm('");
+    chunk_str(req, T("Format microSD as FAT32? All data on the card will be erased.",
+                     "Отформатировать microSD в FAT32? Все данные на карте будут удалены."));
+    chunk_str(req, "')\"><button class=\"del\" type=\"submit\">");
+    chunk_str(req, T("Format as FAT32", "Форматировать в FAT32"));
+    chunk_str(req, "</button></form><a class=\"btn\" style=\"background:#334155\" href=\"/\">");
+    chunk_str(req, T("Refresh", "Обновить"));
+    chunk_str(req, "</a></div></div>");
+    send_html_foot(req);
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
 static esp_err_t send_no_sd_page(httpd_req_t *req)
 {
     app_status_t st;
@@ -497,14 +548,7 @@ static esp_err_t send_no_sd_page(httpd_req_t *req)
                                    "Вставьте отформатированную в FAT32 microSD-карту и нажмите кнопку "
                                    "BOOT один раз (или удерживайте ~2.5 с) для повтора."));
     }
-    return send_message_page(req, "503 Service Unavailable",
-                             T("microSD is not FAT32", "microSD не в FAT32"),
-                             T("The card has no FAT32 filesystem that the file manager can use.",
-                               "На карте нет файловой системы FAT32, доступной файловому менеджеру."),
-                             T("Press the BOOT button once to switch to USB drive mode, format the "
-                               "card as FAT32 on the PC, then switch back to WiFi mode.",
-                               "Нажмите BOOT один раз для перехода в режим USB-диска, отформатируйте "
-                               "карту в FAT32 на ПК, затем вернитесь в режим WiFi."));
+    return send_nofs_page(req, "503 Service Unavailable", NULL);
 }
 
 static esp_err_t redirect_to_dir(httpd_req_t *req, const char *rel,
@@ -746,13 +790,20 @@ static esp_err_t list_handler(httpd_req_t *req)
     /* Upload + new folder forms */
     char qdir[Q_MAX];
     url_encode(rel, qdir, sizeof(qdir));
-    chunk_str(req, "<div class=\"card\"><form method=\"post\" action=\"/upload?dir=");
+    chunk_str(req, "<div class=\"card\"><form id=\"upform\" method=\"post\" action=\"/upload?dir=");
     chunk_str(req, qdir);
-    chunk_str(req, "\" enctype=\"multipart/form-data\"><div class=\"row\">"
-                   "<input type=\"file\" name=\"file\" multiple required>"
-                   "<button type=\"submit\">");
+    chunk_str(req, "\" enctype=\"multipart/form-data\"><div id=\"drop\" class=\"drop\" data-up=\"");
+    chunk_html_escaped(req, T("Uploading", "Загрузка"));
+    chunk_str(req, "\" data-fail=\"");
+    chunk_html_escaped(req, T("Upload failed", "Ошибка загрузки"));
+    chunk_str(req, "\"><p>");
+    chunk_html_escaped(req, T("Drag & drop files here, or choose files:",
+                              "Перетащите файлы сюда или выберите их:"));
+    chunk_str(req, "</p><div class=\"row\"><input id=\"upfile\" type=\"file\" name=\"file\" multiple required>"
+                   "<button id=\"upbtn\" type=\"submit\">");
     chunk_str(req, T("Upload", "Загрузить"));
-    chunk_str(req, "</button></div></form>"
+    chunk_str(req, "</button></div><div id=\"upprog\" class=\"prog\"><i></i></div>"
+                   "<div id=\"uptxt\" class=\"ptxt\"></div></div></form>"
                    "<form method=\"post\" action=\"/mkdir\"><div class=\"row\">"
                    "<input type=\"hidden\" name=\"dir\" value=\"");
     chunk_html_escaped(req, rel);
@@ -834,6 +885,38 @@ static esp_err_t list_handler(httpd_req_t *req)
         chunk_str(req, "</td></tr>");
     }
     chunk_str(req, "</tbody></table></div>");
+
+    /* Drag-and-drop / progress-bar upload (progressive enhancement over the plain form). */
+    chunk_str(req,
+        "<script>(function(){"
+        "var d=document.getElementById('drop'),f=document.getElementById('upform'),i=document.getElementById('upfile');"
+        "if(!d||!f||!i||!window.FormData||!window.XMLHttpRequest)return;"
+        "var p=document.getElementById('upprog'),b=p.firstChild,t=document.getElementById('uptxt'),busy=false;"
+        "function upload(fs){"
+        "if(busy||!fs||!fs.length)return;busy=true;"
+        "var fd=new FormData();"
+        "for(var k=0;k<fs.length;k++){fd.append('file',fs[k],fs[k].name);}"
+        "var x=new XMLHttpRequest();"
+        "x.open('POST',f.getAttribute('action'),true);"
+        "p.className='prog';p.style.display='block';b.style.width='0%';"
+        "t.textContent=d.getAttribute('data-up')+' 0%';"
+        "x.upload.onprogress=function(e){if(e.lengthComputable){var q=Math.round(e.loaded*100/e.total);b.style.width=q+'%';t.textContent=d.getAttribute('data-up')+' '+q+'%';}};"
+        "x.onload=function(){"
+        "if(x.status>=200&&x.status<400){var u=x.responseURL;if(u&&u.indexOf('/upload')<0){location.href=u;}else{location.reload();}}"
+        "else{p.className='prog err';t.textContent=d.getAttribute('data-fail')+' (HTTP '+x.status+')';busy=false;}"
+        "};"
+        "x.onerror=function(){p.className='prog err';t.textContent=d.getAttribute('data-fail');busy=false;};"
+        "x.send(fd);"
+        "}"
+        "f.addEventListener('submit',function(e){if(i.files&&i.files.length){e.preventDefault();upload(i.files);}});"
+        "function over(e){e.preventDefault();e.stopPropagation();}"
+        "function hl(e){over(e);d.classList.add('over');}"
+        "d.addEventListener('dragenter',hl);d.addEventListener('dragover',hl);"
+        "d.addEventListener('dragleave',function(e){over(e);d.classList.remove('over');});"
+        "d.addEventListener('drop',function(e){over(e);d.classList.remove('over');if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)upload(e.dataTransfer.files);});"
+        "window.addEventListener('dragover',function(e){e.preventDefault();});"
+        "window.addEventListener('drop',function(e){e.preventDefault();});"
+        "})();</script>");
 
     send_html_foot(req);
     httpd_resp_send_chunk(req, NULL, 0);
@@ -1320,11 +1403,6 @@ static esp_err_t upload_handler(httpd_req_t *req)
     storage_refresh_space(); /* recursive lock: refresh free space right away */
     storage_fs_unlock();
 
-    if (uploaded > 0) {
-        /* A freshly uploaded passwd.txt changes the WiFi AP password (if valid). */
-        wifi_ap_reload_password_from_sd();
-    }
-
     if (proto_err && uploaded == 0) {
         char m[160];
         snprintf(m, sizeof(m), "%s",
@@ -1422,7 +1500,7 @@ static esp_err_t download_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
 
-    uint8_t *buf = (uint8_t *)malloc(4096);
+    uint8_t *buf = (uint8_t *)malloc(8192);
     if (!buf) {
         fclose(f);
         storage_fs_unlock();
@@ -1434,7 +1512,7 @@ static esp_err_t download_handler(httpd_req_t *req)
 
     uint32_t total = 0;
     for (;;) {
-        size_t n = fread(buf, 1, 4096, f);
+        size_t n = fread(buf, 1, 8192, f);
         if (n == 0) {
             break;
         }
@@ -1571,7 +1649,6 @@ static esp_err_t delete_handler(httpd_req_t *req)
     storage_fs_unlock();
 
     if (ok) {
-        wifi_ap_reload_password_from_sd();
         return redirect_to_dir(req, parent, T("Deleted", "Удалено"), NULL);
     }
     return redirect_to_dir(req, parent, NULL,
@@ -1689,11 +1766,60 @@ static esp_err_t rename_handler(httpd_req_t *req)
     storage_fs_unlock();
 
     if (ok) {
-        wifi_ap_reload_password_from_sd();
         return redirect_to_dir(req, parent, T("Renamed", "Переименовано"), NULL);
     }
     return redirect_to_dir(req, parent, NULL,
                           T("Rename failed (name exists?)", "Ошибка переименования (имя занято?)"));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Format microSD as FAT32                                                    */
+/* ------------------------------------------------------------------------- */
+
+static esp_err_t format_handler(httpd_req_t *req)
+{
+    if (req->content_len > 0) {
+        drain_body(req);
+    }
+
+    if (!storage_fs_lock(400)) {
+        return send_busy_page(req);
+    }
+    if (storage_is_usb_mode()) {
+        storage_fs_unlock();
+        return send_usb_mode_page(req);
+    }
+    if (!storage_card_ok()) {
+        storage_fs_unlock();
+        return send_no_sd_page(req);
+    }
+
+    esp_err_t ret = storage_format_fat32();
+    storage_fs_unlock();
+
+    if (ret == ESP_OK) {
+        const char *msg = T("microSD formatted as FAT32", "microSD отформатирована в FAT32");
+        app_status_event("%s", msg);
+        ESP_LOGI(TAG, "microSD formatted as FAT32 via web");
+        return redirect_to_dir(req, "/", msg, NULL);
+    }
+
+    ESP_LOGE(TAG, "microSD format failed: %s (detail=%s)", esp_err_to_name(ret),
+             storage_sd_detail());
+    const char *msg;
+    if (ret == ESP_ERR_NO_MEM) {
+        msg = T("Not enough memory to format the card. Close other transfers and try again.",
+                "Недостаточно памяти для форматирования карты. Закройте другие передачи и повторите.");
+    } else {
+        msg = T("The card could not be formatted as FAT32. Check that it is not write-protected "
+                "or damaged, then try again.",
+                "Не удалось отформатировать карту в FAT32. Проверьте, что она не защищена от записи "
+                "и не повреждена, затем повторите.");
+    }
+    char hint[96];
+    snprintf(hint, sizeof(hint), T("Status: %s", "Состояние: %s"), storage_sd_detail());
+    return send_message_page(req, "500 Internal Server Error",
+                             T("Format failed", "Ошибка форматирования"), msg, hint);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1741,13 +1867,23 @@ static esp_err_t status_handler(httpd_req_t *req)
     }
     char ev[APP_EVENT_LEN * 2 + 16];
     json_escape(st.last_event, ev, sizeof(ev));
-    char out[1024];
+    char ssid_raw[33];
+    wifi_ap_get_ssid(ssid_raw, sizeof(ssid_raw));
+    char ssid[sizeof(ssid_raw) * 2 + 8];
+    json_escape(ssid_raw, ssid, sizeof(ssid));
+    bool pass_custom = strcmp(cfg.wifi_pass, AP_PASSWORD) != 0;
+    uint32_t heap_free = (uint32_t)esp_get_free_heap_size();
+    uint32_t heap_min = (uint32_t)esp_get_minimum_free_heap_size();
+    uint32_t heap_largest = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    char out[1400];
     int n = snprintf(out, sizeof(out),
                      "{\"mode\":\"%s\",\"card_ok\":%s,\"fs_ok\":%s,\"usb_attached\":%s,\"wifi_up\":%s,"
-                     "\"ip\":\"%s\",\"clients\":%u,\"total_kb\":%u,\"free_kb\":%u,"
+                     "\"ip\":\"%s\",\"ssid\":\"%s\",\"clients\":%u,\"total_kb\":%u,\"free_kb\":%u,"
                      "\"up_count\":%u,\"down_count\":%u,\"del_count\":%u,\"mkdir_count\":%u,"
                      "\"rename_count\":%u,\"lang\":\"%s\",\"boot_mode\":\"%s\","
                      "\"webdav\":%s,\"webdav_running\":%s,\"ftp\":%s,\"ftp_running\":%s,"
+                     "\"bt\":%s,\"bt_running\":%s,\"bt_connected\":%s,"
+                     "\"heap_free\":%u,\"heap_min\":%u,\"heap_largest\":%u,"
                      "\"wifi_pass_custom\":%s,\"last_event\":\"%s\"}",
                      mode,
                      st.card_ok ? "true" : "false",
@@ -1755,6 +1891,7 @@ static esp_err_t status_handler(httpd_req_t *req)
                      st.usb_attached ? "true" : "false",
                      st.wifi_up ? "true" : "false",
                      st.ip,
+                     ssid,
                      (unsigned)st.clients,
                      (unsigned)st.total_kb,
                      (unsigned)st.free_kb,
@@ -1769,7 +1906,13 @@ static esp_err_t status_handler(httpd_req_t *req)
                      webdav_server_is_running() ? "true" : "false",
                      cfg.ftp_enabled ? "true" : "false",
                      ftp_server_is_running() ? "true" : "false",
-                     wifi_ap_using_custom_password() ? "true" : "false",
+                     cfg.bt_enabled ? "true" : "false",
+                     bt_server_is_running() ? "true" : "false",
+                     bt_server_is_connected() ? "true" : "false",
+                     (unsigned)heap_free,
+                     (unsigned)heap_min,
+                     (unsigned)heap_largest,
+                     pass_custom ? "true" : "false",
                      ev);
     if (n < 0 || (size_t)n >= sizeof(out)) {
         n = 0;
@@ -1915,31 +2058,62 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
                      "WebDAV: http://192.168.4.1:8080/ , FTP: ftp://192.168.4.1:21/ (пользователь anonymous, пароль пустой)."));
     chunk_str(req, "</p></div>");
 
-    /* WiFi password */
+    /* WiFi access point (SSID + password are stored in NVS) */
     chunk_str(req, "<div class=\"card\"><h2>");
     chunk_str(req, T("WiFi access point", "Точка доступа WiFi"));
-    chunk_str(req, "</h2><div class=\"setrow\"><label>SSID</label><b>");
-    chunk_html_escaped(req, AP_SSID);
-    chunk_str(req, "</b></div><div class=\"setrow\"><label>");
+    chunk_str(req, "</h2><div class=\"setrow\"><label>");
+    chunk_str(req, T("Network name (SSID)", "Имя сети (SSID)"));
+    chunk_str(req, "</label><input type=\"text\" name=\"ssid\" maxlength=\"32\" required value=\"");
+    chunk_html_escaped(req, cfg.ssid);
+    chunk_str(req, "\"></div><div class=\"setrow\"><label>");
     chunk_str(req, T("Current password", "Текущий пароль"));
     chunk_str(req, "</label><b>");
     chunk_html_escaped(req, pwd);
     chunk_str(req, "</b> (");
-    chunk_str(req, wifi_ap_using_custom_password() ? "passwd.txt" : T("default", "по умолчанию"));
+    chunk_str(req, strcmp(cfg.wifi_pass, AP_PASSWORD) == 0 ? T("default", "по умолчанию")
+                                                           : T("custom", "изменён"));
     chunk_str(req, ")</div><div class=\"setrow\"><label>");
     chunk_str(req, T("New password", "Новый пароль"));
     chunk_str(req, "</label><input type=\"password\" name=\"wifi_pass\" maxlength=\"63\" minlength=\"8\" "
                    "placeholder=\"8-63 ASCII\" autocomplete=\"new-password\"></div>");
     chunk_str(req, "<p class=\"hint\">");
-    chunk_str(req, T("8-63 printable ASCII characters, no spaces at the ends. "
-                     "The password is stored in passwd.txt in the root of the microSD card: "
-                     "you can also copy/edit /passwd.txt directly (via the file manager, WebDAV or FTP). "
-                     "Leave the field empty to keep the current password.",
-                     "8–63 печатных ASCII-символа, без пробелов по краям. "
-                     "Пароль хранится в файле passwd.txt в корне microSD-карты: его можно также "
-                     "положить или изменить вручную через файловый менеджер, WebDAV или FTP. "
-                     "Оставьте поле пустым, чтобы не менять пароль."));
+    chunk_str(req, T("SSID: 1-32 UTF-8 bytes. Password: 8-63 printable ASCII characters, no spaces at the ends. "
+                     "Leave the password field empty to keep the current one. Settings are stored in the device NVS. "
+                     "Changing the SSID or password restarts the access point: reconnect to the new network.",
+                     "SSID: 1–32 байта UTF-8. Пароль: 8–63 печатных ASCII-символа, без пробелов по краям. "
+                     "Оставьте поле пароля пустым, чтобы не менять его. Настройки хранятся в NVS устройства. "
+                     "Смена SSID или пароля перезапускает точку доступа: подключитесь к новой сети заново."));
     chunk_str(req, "</p></div>");
+
+    /* Bluetooth LE */
+    chunk_str(req, "<div class=\"card\"><h2>");
+    chunk_str(req, T("Bluetooth LE", "Bluetooth LE"));
+    chunk_str(req, "</h2><label class=\"opt\"><input type=\"checkbox\" name=\"bt\" value=\"1\"");
+    if (cfg.bt_enabled) {
+        chunk_str(req, " checked");
+    }
+    chunk_str(req, "> ");
+    chunk_str(req, T("Enable BLE file upload (experimental)", "Разрешить приём файлов по BLE (экспериментально)"));
+    chunk_str(req, "</label><p class=\"hint\">");
+    chunk_str(req, T("ESP32-S3 supports Bluetooth LE only (no Classic Bluetooth), so the standard phone "
+                     "\"Send via Bluetooth\" (OPP) is not available. When enabled, the dongle advertises as "
+                     "\"TDongle-S3 BLE\" and accepts files into the microSD root via a small GATT service; "
+                     "use tools/ble_upload.py (Python + bleak) on a PC. BLE speed is low.",
+                     "ESP32-S3 поддерживает только Bluetooth LE (без классического Bluetooth), поэтому стандартная "
+                     "отправка файлов с телефона «по Bluetooth» (OPP) недоступна. При включении донгл рекламируется как "
+                     "\"TDongle-S3 BLE\" и принимает файлы в корень microSD через небольшой GATT-сервис; используйте "
+                     "tools/ble_upload.py (Python + bleak) на ПК. Скорость BLE невысокая."));
+    chunk_str(req, "</p><div class=\"btstate\">");
+    {
+        char bts[200];
+        snprintf(bts, sizeof(bts), T("Status: %s", "Состояние: %s"),
+                 bt_server_is_running()
+                     ? (bt_server_is_connected() ? T("connected", "подключён")
+                                                 : T("advertising", "ожидание подключения"))
+                     : T("off", "выключен"));
+        chunk_str(req, bts);
+    }
+    chunk_str(req, "</div></div>");
 
     chunk_str(req, "<div class=\"row\"><button type=\"submit\">");
     chunk_str(req, T("Save settings", "Сохранить настройки"));
@@ -1960,9 +2134,13 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     snprintf(line, sizeof(line), "FTP: <b>ftp://%s:%d/</b> (%s)<br>", st.ip, FTP_PORT,
              ftp_server_is_running() ? T("running", "запущен") : T("stopped", "остановлен"));
     chunk_str(req, line);
-    snprintf(line, sizeof(line), "WiFi AP: <b>%s</b>", AP_SSID);
-    chunk_str(req, line);
-    chunk_str(req, "</p></div>");
+    chunk_str(req, "BLE: ");
+    chunk_str(req, bt_server_is_running() ? (bt_server_is_connected() ? T("connected", "подключён")
+                                                                       : T("advertising", "ожидание подключения"))
+                                          : T("off", "выключен"));
+    chunk_str(req, "<br>WiFi AP: <b>");
+    chunk_html_escaped(req, cfg.ssid);
+    chunk_str(req, "</b></p></div>");
 
     send_html_foot(req);
     return httpd_resp_send_chunk(req, NULL, 0);
@@ -1970,7 +2148,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
 
 static esp_err_t settings_post_handler(httpd_req_t *req)
 {
-    char body[1200];
+    char body[2048];
     if (!read_form_body(req, body, sizeof(body))) {
         return send_message_page(req, "400 Bad Request",
                                  T("Bad request", "Неверный запрос"),
@@ -1981,57 +2159,78 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     char boot_s[8] = "0";
     char dav_s[8] = "0";
     char ftp_s[8] = "0";
+    char bt_s[8] = "0";
+    char ssid_s[80] = "";
     char newpass[80] = "";
     form_get(body, "lang", lang_s, sizeof(lang_s));
     form_get(body, "boot", boot_s, sizeof(boot_s));
     form_get(body, "webdav", dav_s, sizeof(dav_s));
     form_get(body, "ftp", ftp_s, sizeof(ftp_s));
+    form_get(body, "bt", bt_s, sizeof(bt_s));
     form_get(body, "wifi_pass", newpass, sizeof(newpass));
+    bool has_ssid = form_get(body, "ssid", ssid_s, sizeof(ssid_s));
 
+    if (has_ssid && !wifi_ap_valid_ssid(ssid_s)) {
+        return redirect_settings(req, NULL,
+                                 T("Invalid SSID: 1-32 UTF-8 bytes, no spaces at the ends",
+                                   "Недопустимый SSID: 1–32 байта UTF-8, без пробелов по краям"));
+    }
     if (newpass[0] && !wifi_ap_valid_password(newpass)) {
         return redirect_settings(req, NULL,
                                  T("Invalid WiFi password: 8-63 printable ASCII characters, no spaces at the ends",
                                    "Недопустимый пароль WiFi: 8–63 печатных ASCII-символа, без пробелов по краям"));
     }
 
-    char old_pass[64];
-    wifi_ap_get_password(old_pass, sizeof(old_pass));
-
-    if (newpass[0]) {
-        esp_err_t wret = wifi_ap_save_password_to_sd(newpass);
-        if (wret != ESP_OK) {
-            return redirect_settings(req, NULL,
-                                     T("Cannot write passwd.txt to microSD (card unavailable?)",
-                                       "Не удалось записать passwd.txt на microSD (карта недоступна?)"));
-        }
-    }
-
-    app_config_t cfg;
-    app_config_get(&cfg);
+    app_config_t old_cfg;
+    app_config_get(&old_cfg);
+    app_config_t cfg = old_cfg;
     cfg.lang = (atoi(lang_s) == CFG_LANG_RU) ? CFG_LANG_RU : CFG_LANG_EN;
     cfg.boot_mode = (atoi(boot_s) == CFG_BOOT_USB) ? CFG_BOOT_USB : CFG_BOOT_WIFI;
     cfg.webdav_enabled = atoi(dav_s) ? 1 : 0;
     cfg.ftp_enabled = atoi(ftp_s) ? 1 : 0;
+    cfg.bt_enabled = atoi(bt_s) ? 1 : 0;
+    if (has_ssid) {
+        strlcpy(cfg.ssid, ssid_s, sizeof(cfg.ssid));
+    }
+    if (newpass[0]) {
+        strlcpy(cfg.wifi_pass, newpass, sizeof(cfg.wifi_pass));
+    }
+
+    /* Hot-apply the access point first: if the driver rejects it, keep the old settings. */
+    bool ap_changed = strcmp(cfg.ssid, old_cfg.ssid) != 0 || strcmp(cfg.wifi_pass, old_cfg.wifi_pass) != 0;
+    if (ap_changed) {
+        esp_err_t aret = wifi_ap_set_credentials(cfg.ssid, cfg.wifi_pass);
+        if (aret != ESP_OK) {
+            return redirect_settings(req, NULL,
+                                     T("Failed to apply WiFi AP settings", "Не удалось применить настройки WiFi AP"));
+        }
+    }
 
     esp_err_t ret = app_config_set(&cfg);
     if (ret != ESP_OK) {
+        if (ap_changed) {
+            wifi_ap_set_credentials(old_cfg.ssid, old_cfg.wifi_pass);
+        }
         return redirect_settings(req, NULL,
                                  T("Failed to save settings", "Не удалось сохранить настройки"));
     }
 
     webdav_server_set_enabled(cfg.webdav_enabled != 0);
     ftp_server_set_enabled(cfg.ftp_enabled != 0);
-
-    /* Load the password from passwd.txt (applies a just-written password and picks up manual edits). */
-    if (storage_app_ready()) {
-        wifi_ap_reload_password_from_sd();
+    if (cfg.bt_enabled != old_cfg.bt_enabled ||
+        bt_server_is_running() != (cfg.bt_enabled != 0)) {
+        esp_err_t bret = bt_server_set_enabled(cfg.bt_enabled != 0);
+        if (bret != ESP_OK) {
+            ESP_LOGE(TAG, "BT apply failed: %s", esp_err_to_name(bret));
+            app_status_event(T("BLE start failed", "Ошибка запуска BLE"));
+        }
     }
 
     app_status_event(T("Settings saved", "Настройки сохранены"));
-    ESP_LOGI(TAG, "Settings saved via web: lang=%s boot=%s webdav=%d ftp=%d",
+    ESP_LOGI(TAG, "Settings saved via web: lang=%s boot=%s webdav=%d ftp=%d bt=%d ssid=%s",
              cfg.lang == CFG_LANG_RU ? "ru" : "en",
              cfg.boot_mode == CFG_BOOT_USB ? "usb" : "wifi",
-             cfg.webdav_enabled, cfg.ftp_enabled);
+             cfg.webdav_enabled, cfg.ftp_enabled, cfg.bt_enabled, cfg.ssid);
     return redirect_settings(req, T("Settings saved", "Настройки сохранены"), NULL);
 }
 
@@ -2064,6 +2263,7 @@ esp_err_t web_server_start(void)
         { .uri = "/delete", .method = HTTP_POST, .handler = delete_handler },
         { .uri = "/mkdir", .method = HTTP_POST, .handler = mkdir_handler },
         { .uri = "/rename", .method = HTTP_POST, .handler = rename_handler },
+        { .uri = "/format", .method = HTTP_POST, .handler = format_handler },
         { .uri = "/api/status", .method = HTTP_GET, .handler = status_handler },
         { .uri = "/settings", .method = HTTP_GET, .handler = settings_get_handler },
         { .uri = "/settings", .method = HTTP_POST, .handler = settings_post_handler },

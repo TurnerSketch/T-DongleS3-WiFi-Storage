@@ -37,6 +37,10 @@ esp_err_t storage_enter_usb(void);
 /* Take the card back from the USB host and mount /sdcard (returns ESP_ERR_NOT_FOUND if no FAT). */
 esp_err_t storage_enter_wifi(void);
 
+/* Format the card as FAT32 from WiFi/app mode and mount it at /sdcard.
+ * Updates app_status (card/fs/space/detail). Requires card present and not USB mode. */
+esp_err_t storage_format_fat32(void);
+
 /* Re-initialise the card and (re)mount it for the application. Leaves USB mode. */
 esp_err_t storage_rescan(void);
 

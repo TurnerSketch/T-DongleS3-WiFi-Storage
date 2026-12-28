@@ -1,3 +1,11 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2022 Xinyuan-LilyGO
+ *
+ * Copied from Xinyuan-LilyGO/T-Dongle-S3 (examples/factory_screen/esp_lcd_st7735.c).
+ * See THIRD_PARTY_NOTICES.md for the full license text.
+ */
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_idf_version.h"

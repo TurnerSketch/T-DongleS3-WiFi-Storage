@@ -41,7 +41,7 @@ static const char *TAG = "webdav";
 #define DAV_FULL_MAX  256
 #define DAV_PATH_MAX  1024
 #define DAV_XML_MAX   3072
-#define DAV_IO_BUF    4096
+#define DAV_IO_BUF    8192
 #define DAV_MAX_COPY_DEPTH 8
 
 static httpd_handle_t s_server;
@@ -796,9 +796,6 @@ static esp_err_t dav_put(httpd_req_t *req, const char *rel)
     }
     storage_fs_unlock();
 
-    if (!failed && strcmp(dav_base_name(rel), "passwd.txt") == 0) {
-        wifi_ap_reload_password_from_sd();
-    }
     if (failed) {
         return dav_text(req, "507 Insufficient Storage", "Upload failed (card full or interrupted)");
     }
@@ -830,9 +827,6 @@ static esp_err_t dav_delete(httpd_req_t *req, const char *rel)
         storage_refresh_space();
     }
     storage_fs_unlock();
-    if (ok && strcmp(dav_base_name(rel), "passwd.txt") == 0) {
-        wifi_ap_reload_password_from_sd();
-    }
     if (!ok) {
         return dav_text(req, "409 Conflict", "Cannot delete (folder not empty or busy)");
     }
@@ -972,10 +966,6 @@ static esp_err_t dav_move_copy(httpd_req_t *req, const char *rel, bool is_move)
         storage_refresh_space();
     }
     storage_fs_unlock();
-    if (ok && is_move &&
-        (strcmp(dav_base_name(rel), "passwd.txt") == 0 || strcmp(dav_base_name(dst_rel), "passwd.txt") == 0)) {
-        wifi_ap_reload_password_from_sd();
-    }
 
     if (!ok) {
         return dav_text(req, "409 Conflict", is_move ? "Move failed" : "Copy failed");

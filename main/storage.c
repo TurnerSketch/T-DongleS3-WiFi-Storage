@@ -10,6 +10,9 @@
 
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
+#include "ff.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
 #include "driver/sdmmc_default_configs.h"
 #include "driver/sdmmc_host.h"
 #include "sdmmc_cmd.h"
@@ -95,6 +98,104 @@ static bool detect_fs(void)
         set_detail("ok");
     }
     return s_fs_ok;
+}
+
+/* Release whatever VFS FAT / FatFs / diskio state the app currently holds for
+ * the card. Safe to call when nothing is mounted (NOFS / failed-mount state).
+ *
+ * Only pdrv 0/1 are used (one microSD card, FF_VOLUMES=2). The pointer bookkeeping
+ * in diskio_sdmmc.c keeps stale card pointers, so we unregister by index instead
+ * of trusting ff_diskio_get_pdrv_card(); ff_diskio_unregister() is idempotent. */
+static void fs_teardown_app(void)
+{
+    f_mount(NULL, "0:", 0);
+#if FF_VOLUMES > 1
+    f_mount(NULL, "1:", 0);
+#endif
+    ff_diskio_unregister(0);
+#if FF_VOLUMES > 1
+    ff_diskio_unregister(1);
+#endif
+    esp_err_t ret = esp_vfs_fat_unregister_path(STORAGE_MOUNT);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "esp_vfs_fat_unregister_path failed: %s", esp_err_to_name(ret));
+    }
+}
+
+/* Register diskio + VFS FAT for the card and mount it at /sdcard.
+ * Mirrors the tinyusb_msc storage setup (same base path, max_files, drive string),
+ * so later handovers through tinyusb_msc_set_storage_mount_point() stay in sync.
+ * Used when the component's own mount path cannot be relied upon (after format,
+ * rescan, or a failed component mount). */
+static esp_err_t fs_mount_app(void)
+{
+    fs_teardown_app();
+
+    const BYTE pdrv = 0;
+    ff_diskio_register_sdmmc(pdrv, s_card);
+    ff_sdmmc_set_disk_status_check(pdrv, false);
+
+    const esp_vfs_fat_conf_t conf = {
+        .base_path = STORAGE_MOUNT,
+        .fat_drive = "0:",
+        .max_files = SD_FAT_MAX_FILES,
+    };
+    FATFS *fs = NULL;
+    esp_err_t ret = esp_vfs_fat_register_cfg(&conf, &fs);
+    if (ret != ESP_OK) {
+        fs_teardown_app();
+        return ret;
+    }
+    FRESULT fr = f_mount(fs, "0:", 1);
+    if (fr != FR_OK) {
+        fs_teardown_app();
+        return (fr == FR_NO_FILESYSTEM || fr == FR_INT_ERR) ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+/* Low-level FAT32 format of the raw card (whole drive, 2 FATs).
+ * Caller must have torn down VFS/FAT/diskio state first. */
+static esp_err_t fs_format_card(FRESULT *out_fr)
+{
+    const size_t workbuf_size = 4096;
+    void *workbuf = malloc(workbuf_size);
+    if (!workbuf) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    uint32_t sector_size = s_card->csd.sector_size ? s_card->csd.sector_size : 512;
+    uint64_t bytes = (uint64_t)s_card->csd.capacity * sector_size;
+    /* Largest power-of-two cluster size up to 32 KiB that still yields at least
+     * the 65525 clusters FAT32 requires (small cards get smaller clusters). */
+    uint32_t au_size = 32768;
+    while (au_size > sector_size && (bytes / au_size) < 65525) {
+        au_size /= 2;
+    }
+
+    const BYTE pdrv = 0;
+    ff_diskio_register_sdmmc(pdrv, s_card);
+    ff_sdmmc_set_disk_status_check(pdrv, false);
+    const MKFS_PARM opt = {
+        .fmt = FM_FAT32,
+        .n_fat = 2,
+        .align = 0,
+        .n_root = 0,
+        .au_size = au_size,
+    };
+    FRESULT fr = f_mkfs("0:", &opt, workbuf, workbuf_size);
+    ff_diskio_unregister(pdrv);
+    free(workbuf);
+    if (out_fr) {
+        *out_fr = fr;
+    }
+    if (fr != FR_OK) {
+        ESP_LOGE(TAG, "f_mkfs(FAT32) failed: %d", (int)fr);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "Formatted %.1f MB card as FAT32, cluster %u bytes",
+             (double)bytes / (1024.0 * 1024.0), (unsigned)au_size);
+    return ESP_OK;
 }
 
 /* Release SDMMC host/slot. Only valid while no MSC storage references the card. */
@@ -298,22 +399,22 @@ esp_err_t storage_enter_usb(void)
         return ESP_ERR_TIMEOUT;
     }
 
-    esp_err_t ret = ESP_OK;
     if (!s_usb_mode) {
         ESP_LOGI(TAG, "Handing microSD over to USB host");
-        ret = tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_USB);
-        if (ret == ESP_OK) {
-            s_usb_mode = true;
-            s_fs_ok = false;
-            s_format_required = false;
-            set_detail("USB mode");
-        } else {
-            ESP_LOGE(TAG, "Failed to set USB mount point: %s", esp_err_to_name(ret));
-        }
+        s_format_required = false;
+        /* The component's unmount logs an error and leaves no VFS context when
+         * the card had no filesystem, but it still switches its internal flag
+         * to USB (tinyusb_msc_set_storage_mount_point never propagates errors).
+         * Always finish the teardown ourselves so no VFS/diskio state leaks. */
+        tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_USB);
+        fs_teardown_app();
+        s_usb_mode = true;
+        s_fs_ok = false;
+        set_detail("USB mode");
     }
     publish_status();
     storage_fs_unlock();
-    return ret;
+    return ESP_OK;
 }
 
 esp_err_t storage_enter_wifi(void)
@@ -332,15 +433,117 @@ esp_err_t storage_enter_wifi(void)
         vTaskDelay(pdMS_TO_TICKS(100));
         s_usb_mode = false;
         s_format_required = false;
+        /* Drop any stale application-side state before asking the component
+         * to mount (guards against VFS context exhaustion). */
+        fs_teardown_app();
         tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_APP);
-        if (!detect_fs()) {
-            set_detail("not FAT32");
-            ret = ESP_ERR_NOT_FOUND;
-        }
-    } else if (!detect_fs()) {
-        ret = ESP_ERR_NOT_FOUND;
     }
 
+    if (!s_card_ok) {
+        s_fs_ok = false;
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (!detect_fs()) {
+        if (s_format_required) {
+            set_detail("not FAT32");
+            ret = ESP_ERR_NOT_FOUND;
+        } else {
+            /* The component did not leave a usable filesystem behind.
+             * Mount the card ourselves (the component keeps APP ownership). */
+            esp_err_t mret = fs_mount_app();
+            if (mret == ESP_OK && detect_fs()) {
+                ret = ESP_OK;
+            } else {
+                if (mret == ESP_OK) {
+                    fs_teardown_app();
+                    mret = ESP_FAIL;
+                }
+                s_fs_ok = false;
+                set_detail(mret == ESP_ERR_NOT_FOUND ? "not FAT32" : "mount err");
+                ret = mret;
+            }
+        }
+    }
+
+    publish_status();
+    storage_fs_unlock();
+    return ret;
+}
+
+/* Format the card as FAT32 (from WiFi/app mode) and remount it at /sdcard. */
+esp_err_t storage_format_fat32(void)
+{
+    if (!s_msc || !s_card_ok) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!storage_fs_lock(portMAX_DELAY)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_usb_mode) {
+        storage_fs_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_LOGI(TAG, "Formatting microSD card as FAT32");
+    set_detail("formatting");
+    publish_status();
+    s_fs_ok = false;
+    s_format_required = false;
+
+    /* Talk to the raw card with the already-initialised card handle. A full
+     * sdmmc_card_init() (CMD0 + identification + SCR) is avoided here because
+     * the card is known to be alive (it was just probed) and re-identifying it
+     * after a USB session has proven unreliable; it is only used as a retry. */
+    fs_teardown_app();
+
+    FRESULT fr = FR_OK;
+    esp_err_t ret = fs_format_card(&fr);
+    if (ret != ESP_OK && fr != FR_OK) {
+        ESP_LOGW(TAG, "f_mkfs failed (%d), re-initialising card and retrying once", (int)fr);
+        fs_teardown_app();
+        esp_err_t iret = sdmmc_card_init(&s_host, s_card);
+        if (iret != ESP_OK) {
+            ESP_LOGE(TAG, "sdmmc_card_init failed before format retry: %s", esp_err_to_name(iret));
+            s_card_ok = false;
+            ret = iret;
+        } else {
+            ret = fs_format_card(&fr);
+        }
+    }
+
+    bool formatted = (ret == ESP_OK && fr == FR_OK);
+    if (formatted) {
+        ret = fs_mount_app();
+        if (ret == ESP_OK && !detect_fs()) {
+            /* Post-format mount succeeded but the new volume is unusable. */
+            fs_teardown_app();
+            ret = ESP_FAIL;
+        }
+    } else {
+        if (ret == ESP_OK) {
+            ret = ESP_FAIL;
+        }
+        /* Formatting failed: try to bring back the old filesystem, if any. */
+        if (s_card_ok) {
+            if (fs_mount_app() == ESP_OK) {
+                (void)detect_fs();
+            } else {
+                fs_teardown_app();
+            }
+        }
+    }
+
+    if (ret == ESP_OK && s_fs_ok) {
+        set_detail("ok");
+    } else {
+        s_fs_ok = false;
+        if (!s_card_ok) {
+            set_detail(ret == ESP_ERR_TIMEOUT ? "no card" : "card err");
+        } else {
+            set_detail(formatted ? "mount err" : "format err");
+        }
+    }
+    ESP_LOGI(TAG, "Format result: %s (fs_ok=%d, total=%u KB, free=%u KB)",
+             esp_err_to_name(ret), s_fs_ok, (unsigned)s_total_kb, (unsigned)s_free_kb);
     publish_status();
     storage_fs_unlock();
     return ret;
@@ -358,41 +561,49 @@ esp_err_t storage_rescan(void)
     s_usb_mode = false;
 
     if (s_msc) {
-        /*
-         * Force the storage object out of the APP state (which is sticky even when no
-         * filesystem was mounted) and back, re-initialising the card on the way.
-         * This avoids tinyusb_msc_delete_storage(), whose internal ESP_ERROR_CHECK()
-         * aborts when the card carries no filesystem.
-         */
-        set_detail("rescanning");
-        if (!was_usb) {
-            /* Unmount /sdcard so the card can be re-initialised safely. */
-            tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_USB);
-            vTaskDelay(pdMS_TO_TICKS(80));
-            ret = sdmmc_card_init(&s_host, s_card);
-        } else {
-            /* Coming back from USB: give deferred writes time to settle first. */
-            vTaskDelay(pdMS_TO_TICKS(150));
-            ret = sdmmc_card_init(&s_host, s_card);
-        }
-        if (ret == ESP_OK) {
-            s_card_ok = true;
-            s_format_required = false;
-            tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_APP);
-            if (detect_fs()) {
-                set_detail("ok");
-            } else {
-                s_fs_ok = false;
-                set_detail("not FAT32");
-            }
-        } else {
-            ESP_LOGW(TAG, "sdmmc_card_init failed during rescan: %s", esp_err_to_name(ret));
+        if (!s_card) {
             s_card_ok = false;
             s_fs_ok = false;
-            set_detail(ret == ESP_ERR_TIMEOUT ? "no card" : "card err");
-            /* Return storage to the APP flag state: the USB host then sees "no media". */
+            set_detail("no card");
+            ret = ESP_ERR_INVALID_STATE;
+        } else {
+            set_detail("rescanning");
+            s_fs_ok = false;
             s_format_required = false;
-            tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_APP);
+            if (was_usb) {
+                /* Hide the card from the USB host first, then drop whatever
+                 * filesystem the component may have mounted during the switch. */
+                vTaskDelay(pdMS_TO_TICKS(150));
+                tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_APP);
+                fs_teardown_app();
+            } else {
+                fs_teardown_app();
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
+
+            /* Re-identify the card (handles card swaps); the component keeps
+             * APP ownership throughout, so the card is never exposed to USB. */
+            ret = sdmmc_card_init(&s_host, s_card);
+            if (ret == ESP_OK) {
+                s_card_ok = true;
+                esp_err_t mret = fs_mount_app();
+                if (mret == ESP_OK && detect_fs()) {
+                    ret = ESP_OK;
+                } else {
+                    if (mret == ESP_OK) {
+                        fs_teardown_app();
+                        mret = ESP_FAIL;
+                    }
+                    s_fs_ok = false;
+                    set_detail(mret == ESP_ERR_NOT_FOUND ? "not FAT32" : "mount err");
+                    ret = mret;
+                }
+            } else {
+                ESP_LOGW(TAG, "sdmmc_card_init failed during rescan: %s", esp_err_to_name(ret));
+                s_card_ok = false;
+                s_fs_ok = false;
+                set_detail(ret == ESP_ERR_TIMEOUT ? "no card" : "card err");
+            }
         }
     } else {
         /* No storage object yet (no card at boot): try to bring up the card now. */

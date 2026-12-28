@@ -10,6 +10,8 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
@@ -138,37 +140,127 @@ static const uint8_t *glyph_for_cp(uint32_t cp, uint8_t fallback[5])
     return fallback;
 }
 
-/* Draw text using the 5x7 font (6 px advance, 8 px line height), scaled by 1..3.
- * Stops at max_chars or when the line reaches the right screen edge. */
-static void fb_text(int x, int y, const char *str, uint16_t fg, uint16_t bg, int scale, int max_chars)
+/* Draw one glyph (5x7 font, 6 px advance, 8 px line height since 1), scaled by 1..3. */
+static void draw_glyph(int x, int y, uint32_t cp, uint16_t fg, uint16_t bg, int scale)
+{
+    uint8_t fallback[5];
+    const uint8_t *glyph = glyph_for_cp(cp, fallback);
+    int cw = 6 * scale;
+    int ch = 8 * scale;
+
+    /* character background */
+    fb_fill_rect(x, y, cw, ch, bg);
+
+    for (int col = 0; col < 5; col++) {
+        uint8_t bits = glyph[col];
+        for (int row = 0; row < 8; row++) {
+            if (bits & (1u << row)) {
+                fb_fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
+            }
+        }
+    }
+}
+
+/* Draw at most max_chars characters starting from the skip-th character of str. */
+static void fb_text_tail(int x, int y, const char *str, uint16_t fg, uint16_t bg, int scale,
+                         int skip, int max_chars)
 {
     if (scale < 1) {
         scale = 1;
     }
     int cw = 6 * scale;
-    int ch = 8 * scale;
     const char *p = str ? str : "";
+    int idx = 0;
     int drawn = 0;
-    while (*p && drawn < max_chars && x < LCD_WIDTH) {
-        uint8_t fallback[5];
+    while (*p && drawn < max_chars && x + cw <= LCD_WIDTH) {
         uint32_t cp = utf8_next(&p);
-        const uint8_t *glyph = glyph_for_cp(cp, fallback);
-
-        /* character background */
-        fb_fill_rect(x, y, cw, ch, bg);
-
-        for (int col = 0; col < 5; col++) {
-            uint8_t bits = glyph[col];
-            for (int row = 0; row < 8; row++) {
-                if (bits & (1u << row)) {
-                    int px_x = x + col * scale;
-                    int px_y = y + row * scale;
-                    fb_fill_rect(px_x, px_y, scale, scale, fg);
-                }
-            }
+        if (idx++ < skip) {
+            continue;
         }
+        draw_glyph(x, y, cp, fg, bg, scale);
         x += cw;
         drawn++;
+    }
+}
+
+/* Draw text using the 5x7 font, stopping at max_chars or the right screen edge. */
+static void fb_text(int x, int y, const char *str, uint16_t fg, uint16_t bg, int scale, int max_chars)
+{
+    fb_text_tail(x, y, str, fg, bg, scale, 0, max_chars);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Slow marquee for lines wider than the 160 px screen                        */
+/* ------------------------------------------------------------------------- */
+
+#define MARQ_X          2
+#define MARQ_VISIBLE    ((LCD_WIDTH - MARQ_X) / 6)  /* 26 characters */
+#define MARQ_GAP_CHARS  4
+#define MARQ_HOLD_MS    700
+#define MARQ_STEP_MS    400
+#define MARQ_SLOTS      3
+
+typedef struct {
+    char text[128];
+    uint32_t since_ms;
+} marq_slot_t;
+
+static marq_slot_t s_marq[MARQ_SLOTS];
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+/* Draw a line at x=2; if it is longer than the screen, scroll it slowly to the left
+ * (hold at the start, then one character every MARQ_STEP_MS, wrapping with a gap).
+ * Each slot remembers its own text and scroll position. */
+static void fb_text_marquee(int slot, int y, const char *str, uint16_t fg, uint16_t bg)
+{
+    if (!s_fb) {
+        return;
+    }
+    if (!str) {
+        str = "";
+    }
+    if (slot < 0 || slot >= MARQ_SLOTS) {
+        slot = 0;
+    }
+    marq_slot_t *m = &s_marq[slot];
+    if (strcmp(m->text, str) != 0) {
+        strlcpy(m->text, str, sizeof(m->text));
+        m->since_ms = now_ms();
+    }
+
+    int total = text_chars(m->text);
+    if (total <= MARQ_VISIBLE) {
+        fb_text(MARQ_X, y, m->text, fg, bg, 1, 255);
+        return;
+    }
+
+    int cycle = total + MARQ_GAP_CHARS;
+    uint32_t elapsed = now_ms() - m->since_ms;
+    int start = 0;
+    if (elapsed > MARQ_HOLD_MS) {
+        start = (int)(((elapsed - MARQ_HOLD_MS) / MARQ_STEP_MS) % (uint32_t)cycle);
+    }
+
+    int visible = MARQ_VISIBLE;
+    if (start < total) {
+        int first = total - start;
+        if (first > visible) {
+            first = visible;
+        }
+        fb_text_tail(MARQ_X, y, m->text, fg, bg, 1, start, first);
+        if (first < visible) {
+            fb_text_tail(MARQ_X + first * 6, y, m->text, fg, bg, 1, 0, visible - first);
+        }
+    } else {
+        /* Gap between the end and the wrapped start: gap blank cells, then the text. */
+        int gap = cycle - start;
+        if (gap < visible) {
+            fb_text_tail(MARQ_X + gap * 6, y, m->text, fg, bg, 1, 0, visible - gap);
+        }
     }
 }
 
@@ -332,7 +424,9 @@ void display_render(const app_status_t *st)
     }
 
     char line[96];
+    char ssid[33];
     char sz[16];
+    wifi_ap_get_ssid(ssid, sizeof(ssid));
     fb_clear(C_BG);
     draw_header(label, hdr);
 
@@ -340,8 +434,8 @@ void display_render(const app_status_t *st)
         const char *ip = (st->wifi_up && st->ip[0]) ? st->ip : T("Starting...", "Запуск...");
         fb_text_center(14, ip, C_CYAN, C_BG, 2);
 
-        snprintf(line, sizeof(line), T("SSID: %s", "СЕТЬ: %s"), AP_SSID);
-        fb_text(2, 32, line, C_WHITE, C_BG, 1, 255);
+        snprintf(line, sizeof(line), T("SSID: %s", "СЕТЬ: %s"), ssid);
+        fb_text_marquee(0, 32, line, C_WHITE, C_BG);
 
         char pass[64];
         wifi_ap_get_password(pass, sizeof(pass));
@@ -354,7 +448,7 @@ void display_render(const app_status_t *st)
         fb_text(2, 48, line, C_GREEN, C_BG, 1, 255);
 
         snprintf(line, sizeof(line), T("EV: %s", "Соб: %s"), st->last_event);
-        fb_text(2, 56, line, C_YELLOW, C_BG, 1, 255);
+        fb_text_marquee(1, 56, line, C_YELLOW, C_BG);
 
         snprintf(line, sizeof(line), T("CLI:%u  UP:%u  DN:%u", "КЛ:%u  ЗАГР:%u  СКАЧ:%u"),
                  (unsigned)st->clients, (unsigned)st->up_count, (unsigned)st->down_count);
@@ -379,7 +473,7 @@ void display_render(const app_status_t *st)
         fb_text(2, 32, T("Card is not FAT32", "Карта не в FAT32"), C_WHITE, C_BG, 1, 255);
         fb_text(2, 40, T("Format via USB on PC", "Формат через USB на ПК"), C_YELLOW, C_BG, 1, 255);
         if (st->wifi_up) {
-            snprintf(line, sizeof(line), "AP: %s", AP_SSID);
+            snprintf(line, sizeof(line), "AP: %s", ssid);
         } else {
             snprintf(line, sizeof(line), "%s", T("WiFi AP: failed", "WiFi AP: ошибка"));
         }
@@ -387,7 +481,7 @@ void display_render(const app_status_t *st)
         snprintf(line, sizeof(line), "http://%s", st->ip);
         fb_text(2, 56, line, C_CYAN, C_BG, 1, 255);
         snprintf(line, sizeof(line), T("EV: %s", "Соб: %s"), st->last_event);
-        fb_text(2, 64, line, C_YELLOW, C_BG, 1, 255);
+        fb_text_marquee(1, 64, line, C_YELLOW, C_BG);
         fb_text(2, 72, T("BTN:USB  HOLD:rescan", "КН:USB  УДЕРЖ:СКАН"), C_DIM, C_BG, 1, 255);
     } else if (st->mode == APP_MODE_NOSD) {
         fb_text_center(14, T("NO SD CARD", "НЕТ КАРТЫ"), C_RED, C_BG, 2);
@@ -396,11 +490,11 @@ void display_render(const app_status_t *st)
                  st->sd_detail[0] ? st->sd_detail : "unknown");
         fb_text(2, 40, line, C_RED, C_BG, 1, 255);
         if (st->wifi_up) {
-            snprintf(line, sizeof(line), "AP: %s", AP_SSID);
+            snprintf(line, sizeof(line), "AP: %s", ssid);
         } else {
             snprintf(line, sizeof(line), "%s", T("WiFi AP: failed", "WiFi AP: ошибка"));
         }
-        fb_text(2, 48, line, C_WHITE, C_BG, 1, 255);
+        fb_text_marquee(0, 48, line, C_WHITE, C_BG);
         snprintf(line, sizeof(line), "http://%s", st->ip);
         fb_text(2, 56, line, C_CYAN, C_BG, 1, 255);
         snprintf(line, sizeof(line), T("CLI:%u  web UI: see error", "КЛ:%u  веб: см. ошибку"),
@@ -411,7 +505,7 @@ void display_render(const app_status_t *st)
         /* BOOT */
         fb_text_center(14, T("STARTING", "ЗАПУСК"), C_CYAN, C_BG, 2);
         snprintf(line, sizeof(line), T("EV: %s", "Соб: %s"), st->last_event);
-        fb_text(2, 40, line, C_YELLOW, C_BG, 1, 255);
+        fb_text_marquee(1, 40, line, C_YELLOW, C_BG);
         fb_text_center(64, "LilyGo T-Dongle S3", C_DIM, C_BG, 1);
     }
 

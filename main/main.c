@@ -8,6 +8,7 @@
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
@@ -21,6 +22,7 @@
 #include "app_config.h"
 #include "app_status.h"
 #include "board.h"
+#include "bt_server.h"
 #include "display.h"
 #include "ftp_server.h"
 #include "storage.h"
@@ -32,7 +34,8 @@ static const char *TAG = "tdongle";
 
 #define LONG_PRESS_MS   2500
 #define BTN_POLL_MS     10
-#define UI_PERIOD_MS    250
+#define UI_PERIOD_MS    200
+#define UI_SPACE_TICKS  50  /* refresh free space every 10 s (f_getfree scans the FAT) */
 
 /* ------------------------------------------------------------------------- */
 /* Mode bookkeeping                                                          */
@@ -134,9 +137,6 @@ static void enter_wifi_mode(void)
 {
     storage_enter_wifi();
     sync_mode();
-    if (storage_app_ready()) {
-        wifi_ap_reload_password_from_sd();
-    }
     app_status_event(T("WiFi mode", "Режим WiFi"));
     ESP_LOGI(TAG, "Mode: WiFi file server");
 }
@@ -148,7 +148,6 @@ static void do_rescan(void)
     sync_mode();
     if (ret == ESP_OK) {
         if (storage_app_ready()) {
-            wifi_ap_reload_password_from_sd();
             app_status_event(T("SD ready", "SD готова"));
         } else if (storage_card_ok()) {
             app_status_event(T("Card is not FAT32", "Карта не в FAT32"));
@@ -241,7 +240,7 @@ static void ui_task(void *arg)
     uint32_t tick = 0;
 
     for (;;) {
-        if ((tick % 4) == 0) {
+        if ((tick % UI_SPACE_TICKS) == 0) {
             storage_refresh_space();
         }
         sync_mode();
@@ -289,7 +288,6 @@ void app_main(void)
     ret = storage_init();
     ESP_LOGI(TAG, "Storage init: %s (card=%d fs=%d)", esp_err_to_name(ret),
              storage_card_ok(), storage_app_ready());
-    wifi_ap_reload_password_from_sd();
     sync_mode();
 
     usb_init();
@@ -322,8 +320,20 @@ void app_main(void)
         ESP_LOGE(TAG, "FTP start failed: %s", esp_err_to_name(ret));
     }
 
-    ESP_LOGI(TAG, "T-Dongle S3 ready: SSID=%s URL=http://192.168.4.1 WebDAV=:%d FTP=:%d",
-             AP_SSID, WEBDAV_PORT, FTP_PORT);
+    if (cfg.bt_enabled) {
+        ret = bt_server_set_enabled(true);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "BLE start failed: %s", esp_err_to_name(ret));
+        }
+    }
+
+    char ssid[33];
+    wifi_ap_get_ssid(ssid, sizeof(ssid));
+    ESP_LOGI(TAG, "T-Dongle S3 ready: SSID=%s URL=http://192.168.4.1 WebDAV=:%d FTP=:%d BLE=%d",
+             ssid, WEBDAV_PORT, FTP_PORT, cfg.bt_enabled);
+    ESP_LOGI(TAG, "Heap: free=%u min=%u largest=%u", (unsigned)esp_get_free_heap_size(),
+             (unsigned)esp_get_minimum_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
 
     xTaskCreate(button_task, "button", 4096, NULL, 6, NULL);
     xTaskCreate(ui_task, "ui", 4096, NULL, 4, NULL);
